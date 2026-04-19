@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="UTF-8">
+<title>RoZsaru – Firebase → Google Sheets Migráció</title>
+<style>
+body{font-family:Arial,sans-serif;background:#0d1b2e;color:#f0f4f8;padding:30px;max-width:700px;margin:0 auto}
+h1{color:#c9a84c;margin-bottom:6px}
+p{color:#8a9bb0;font-size:.9rem;margin-bottom:24px}
+.panel{background:#162540;border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:20px;margin-bottom:16px}
+label{font-size:.75rem;letter-spacing:1px;text-transform:uppercase;color:#8a9bb0;display:block;margin-bottom:6px}
+input{width:100%;padding:10px 12px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.15);border-radius:8px;color:#fff;font-size:.9rem;box-sizing:border-box;margin-bottom:14px}
+button{width:100%;padding:14px;background:#c9a84c;color:#0d1b2e;border:none;border-radius:10px;font-size:1rem;font-weight:700;cursor:pointer;letter-spacing:1px}
+button:disabled{opacity:.5;cursor:not-allowed}
+.log{background:#0d1b2e;border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:14px;margin-top:16px;max-height:400px;overflow-y:auto;font-size:.82rem;font-family:monospace;line-height:1.8}
+.ok{color:#52be80}
+.err{color:#e74c3c}
+.info{color:#c9a84c}
+.warn{color:#f39c12}
+</style>
+</head>
+<body>
+<h1>🔄 RoZsaru Migráció</h1>
+<p>Ez az eszköz átmásolja az összes adatot a Firebase-ből a Google Sheetsbe. Csak egyszer kell futtatni.</p>
+
+<div class="panel">
+  <label>Firebase Projekt ID</label>
+  <input id="fb-project" value="rozsaru2" placeholder="pl. rozsaru2">
+  <label>Firebase API Kulcs</label>
+  <input id="fb-key" value="AIzaSyABpkA8fL23HUzI6mbjk9g6H18u0eICgZQ" placeholder="AIzaSy...">
+  <label>Google Apps Script URL</label>
+  <input id="gs-url" value="https://script.google.com/macros/s/AKfycby1vLHYzzofdtT-eSVDUcvYuq_UBhdJnJZhNVVYw6X7zIkczy8i0I2bQ4BKu0jovsvX/exec" placeholder="https://script.google.com/macros/s/.../exec">
+  <button id="btn" onclick="startMigration()">🚀 Migráció Indítása</button>
+  <div class="log" id="log" style="display:none"></div>
+</div>
+
+<script>
+const COLLECTIONS = ['officers','wanted','service','fines','notes','permits','rankup','storage','dayoff','resign','tanking'];
+
+function log(msg, type='info'){
+  const el = document.getElementById('log');
+  el.style.display = 'block';
+  el.innerHTML += `<div class="${type}">${msg}</div>`;
+  el.scrollTop = el.scrollHeight;
+}
+
+// Firebase REST lekérdezés
+async function fbQuery(col, projectId, apiKey){
+  const base = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`;
+  const body = {structuredQuery:{from:[{collectionId:col}],orderBy:[{field:{fieldPath:'createdAt'},direction:'DESCENDING'}]}};
+  const r = await fetch(`${base}:runQuery?key=${apiKey}`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok) throw new Error('Firebase HTTP ' + r.status);
+  const rows = await r.json();
+  return rows.filter(x=>x.document).map(x=>parseFbDoc(x.document));
+}
+
+function parseFbDoc(doc){
+  if(!doc||!doc.fields) return null;
+  const o = {_id: doc.name?.split('/').pop()};
+  for(const [k,v] of Object.entries(doc.fields)){
+    if(v.stringValue!==undefined) o[k]=v.stringValue;
+    else if(v.booleanValue!==undefined) o[k]=String(v.booleanValue);
+    else if(v.integerValue!==undefined) o[k]=v.integerValue;
+    else o[k]='';
+  }
+  return o;
+}
+
+// Google Sheets feltöltés
+async function gsAdd(gsUrl, col, data){
+  data.updatedAt = data.updatedAt || new Date().toISOString();
+  data.createdAt = data.createdAt || new Date().toISOString();
+  const r = await fetch(gsUrl + '?method=ADD&col=' + encodeURIComponent(col), {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({data})
+  });
+  const j = await r.json();
+  if(!j.ok) throw new Error(j.error || 'GS hiba');
+  return j.result;
+}
+
+async function startMigration(){
+  const projectId = document.getElementById('fb-project').value.trim();
+  const apiKey    = document.getElementById('fb-key').value.trim();
+  const gsUrl     = document.getElementById('gs-url').value.trim();
+  const btn       = document.getElementById('btn');
+
+  if(!projectId||!apiKey||!gsUrl){
+    alert('Töltsd ki az összes mezőt!'); return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = '⏳ Folyamatban...';
+  document.getElementById('log').innerHTML = '';
+
+  log('🚀 Migráció elindítva...', 'info');
+  log(`📦 Kollekciók: ${COLLECTIONS.join(', ')}`, 'info');
+
+  let totalOk = 0, totalErr = 0;
+
+  for(const col of COLLECTIONS){
+    log(`\n📂 ${col} feldolgozása...`, 'info');
+    try{
+      const items = await fbQuery(col, projectId, apiKey);
+      log(`   → ${items.length} bejegyzés találva`, 'info');
+
+      if(items.length === 0){ log(`   ✓ Üres, kihagyva`, 'ok'); continue; }
+
+      let ok=0, err=0;
+      for(const item of items){
+        try{
+          const {_id, ...data} = item; // _id-t nem küldjük át, GS generál újat
+          await gsAdd(gsUrl, col, data);
+          ok++;
+          // Kis szünet hogy ne terheljük túl az Apps Scriptet
+          await new Promise(r=>setTimeout(r,150));
+        }catch(e){
+          log(`   ❌ Hiba (${item._id}): ${e.message}`, 'err');
+          err++;
+        }
+      }
+      log(`   ✅ ${ok} átmásolva, ${err} hiba`, ok>0?'ok':'warn');
+      totalOk += ok; totalErr += err;
+
+    }catch(e){
+      log(`   ❌ Kollekció hiba: ${e.message}`, 'err');
+      totalErr++;
+    }
+  }
+
+  log(`\n════════════════════════════`, 'info');
+  log(`✅ Kész! ${totalOk} bejegyzés átmásolva, ${totalErr} hiba`, totalOk>0?'ok':'warn');
+  log(`Most nyisd meg a RoZsaru_GoogleSheets.html fájlt!`, 'info');
+
+  btn.disabled = false;
+  btn.textContent = '✅ Migráció befejezve!';
+}
+</script>
+</body>
+</html>
